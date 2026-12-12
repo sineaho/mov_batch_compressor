@@ -1,0 +1,43 @@
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Distribution / Packaging (PyInstaller 등 실행 파일 빌드 시)
+build/
+dist/
+*.spec
+*.egg-info/
+
+# Application runtime config & logs (자동 생성되는 설정 및 압축 이력 로그)
+mov_compressor_config.json
+mov_compression_history.jsonl
+*.log
+
+# Sample & test video files (테스트용 대용량 영상 파일 Git 업로드 방지)
+*.mov
+*.MOV
+*.mp4
+*.MP4
+*.mkv
+*.avi
+*.m4v
+*.webm
+
+# IDE / Editor settings
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS generated files
+.DS_Store
+Thumbs.db
+desktop.ini

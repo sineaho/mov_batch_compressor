@@ -1,0 +1,2 @@
+# Optional GUI Drag & Drop support (falls back gracefully to standard tkinter if omitted)
+tkinterdnd2>=0.3.0
