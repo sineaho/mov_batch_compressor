@@ -19,17 +19,32 @@ dist/
 # Application runtime config & logs (자동 생성되는 설정 및 압축 이력 로그)
 mov_compressor_config.json
 mov_compression_history.jsonl
+video_compressor_config.json
+video_compression_history.jsonl
 *.log
 
 # Sample & test video files (테스트용 대용량 영상 파일 Git 업로드 방지)
 *.mov
 *.MOV
+*.avi
+*.AVI
 *.mp4
 *.MP4
 *.mkv
-*.avi
-*.m4v
+*.MKV
+*.wmv
+*.WMV
+*.flv
+*.FLV
 *.webm
+*.WEBM
+*.m4v
+*.ts
+*.mts
+*.m2ts
+*.mpg
+*.mpeg
+*.3gp
 
 # IDE / Editor settings
 .vscode/

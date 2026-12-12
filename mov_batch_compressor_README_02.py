@@ -2,22 +2,35 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
+import time
 import tkinter as tk
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+
+    HAS_DND = True
+except ImportError:
+    DND_FILES = None
+    TkinterDnD = None
+    HAS_DND = False
 
 
 CONFIG_FILE = "mov_compressor_config.json"
+LOG_HISTORY_FILE = "mov_compression_history.jsonl"
+SUPPORTED_EXTS = {".mov", ".mp4", ".mkv", ".avi", ".m4v", ".webm"}
 
 
 @dataclass
 class CompressionSettings:
-    codec: str = "libx265"
-    crf: int = 28
-    preset: str = "slow"
+    codec_label: str = "H.265 / HEVC (CPU - 최고 압축률)"
+    quality_value: int = 28
+    preset_label: str = "slow (고효율 압축)"
     resolution: str = "원본 유지"
     fps: str = "원본 유지"
     audio_bitrate: str = "96k"
@@ -34,12 +47,14 @@ class VideoTaskItem:
     source_path: Path
     output_stem: str
     status: str = "대기 중"
+    progress_pct: float = 0.0
     orig_size_mb: float = 0.0
     comp_size_mb: float = 0.0
+    elapsed_sec: float = 0.0
 
 
 class ConfigRepository:
-    """설정 저장 및 로드를 담당하는 클래스 (SRP)"""
+    """설정 저장 및 로드를 담당하는 저장소 (SRP)"""
 
     def __init__(self, config_path: Path):
         self.config_path = config_path
@@ -64,8 +79,35 @@ class ConfigRepository:
             pass
 
 
+class CompressionAuditLogger:
+    """압축 작업 결과 및 절감 통계 기록 (SRP)"""
+
+    def __init__(self, log_path: Path):
+        self.log_path = log_path
+
+    def record(self, task: VideoTaskItem, output_path: Path, settings: CompressionSettings) -> None:
+        saved_mb = max(0.0, task.orig_size_mb - task.comp_size_mb)
+        ratio_pct = (saved_mb / task.orig_size_mb * 100.0) if task.orig_size_mb > 0 else 0.0
+        entry = {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "source": str(task.source_path),
+            "output": str(output_path),
+            "codec": settings.codec_label,
+            "quality": settings.quality_value,
+            "orig_mb": round(task.orig_size_mb, 2),
+            "comp_mb": round(task.comp_size_mb, 2),
+            "saved_pct": round(ratio_pct, 1),
+            "elapsed_sec": round(task.elapsed_sec, 2),
+        }
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+
 class FilenameResolver:
-    """파일명 생성 및 중복 방지 유틸리티 (SRP)"""
+    """출력 파일명 생성, 특수문자 정제 및 충돌 방지 (SRP)"""
 
     INVALID_CHARS = re.compile(r'[\\/*?:"<>|]')
 
@@ -97,50 +139,169 @@ class FilenameResolver:
         return candidate
 
 
-class FFmpegCompressor:
-    """FFmpeg CLI 실행 및 인코딩 명령어 조립 담당 (SRP)"""
+class CodecRegistry:
+    """CPU 및 GPU 하드웨어 인코더 옵션 매핑 (OCP)"""
 
-    RESOLUTION_MAP = {
+    CODEC_SPECS: Dict[str, Dict[str, object]] = {
+        "H.265 / HEVC (CPU - 최고 압축률)": {
+            "encoder": "libx265",
+            "quality_flag": "-crf",
+            "is_gpu": False,
+            "extra_args": ["-tag:v", "hvc1"],
+        },
+        "H.264 / AVC (CPU - 범용 호환성)": {
+            "encoder": "libx264",
+            "quality_flag": "-crf",
+            "is_gpu": False,
+            "extra_args": ["-pix_fmt", "yuv420p"],
+        },
+        "AV1 (CPU - 극한 압축/저속)": {
+            "encoder": "libsvtav1",
+            "quality_flag": "-crf",
+            "is_gpu": False,
+            "extra_args": [],
+        },
+        "HEVC NVENC (NVIDIA GPU 초고속)": {
+            "encoder": "hevc_nvenc",
+            "quality_flag": "-cq",
+            "is_gpu": True,
+            "extra_args": ["-rc", "vbr", "-b:v", "0", "-tag:v", "hvc1"],
+        },
+        "H.264 NVENC (NVIDIA GPU 고속)": {
+            "encoder": "h264_nvenc",
+            "quality_flag": "-cq",
+            "is_gpu": True,
+            "extra_args": ["-rc", "vbr", "-b:v", "0", "-pix_fmt", "yuv420p"],
+        },
+        "HEVC QSV (Intel GPU 가속)": {
+            "encoder": "hevc_qsv",
+            "quality_flag": "-global_quality",
+            "is_gpu": True,
+            "extra_args": ["-tag:v", "hvc1"],
+        },
+        "HEVC AMF (AMD GPU 가속)": {
+            "encoder": "hevc_amf",
+            "quality_flag": "-qp_i",
+            "is_gpu": True,
+            "extra_args": ["-tag:v", "hvc1"],
+        },
+    }
+
+    PRESET_MAP: Dict[str, Tuple[str, str]] = {
+        "ultrafast (최고 속도)": ("ultrafast", "p1"),
+        "fast (빠름)": ("fast", "p3"),
+        "medium (균형)": ("medium", "p4"),
+        "slow (고효율 압축)": ("slow", "p6"),
+        "veryslow (최대 압축)": ("veryslow", "p7"),
+    }
+
+    RESOLUTION_MAP: Dict[str, Optional[str]] = {
         "원본 유지": None,
         "1080p (FHD)": "scale=-2:1080",
         "720p (HD)": "scale=-2:720",
         "480p (SD)": "scale=-2:480",
     }
 
-    def __init__(self, ffmpeg_bin: str = "ffmpeg"):
-        self.ffmpeg_bin = ffmpeg_bin
+    @classmethod
+    def get_available_labels(cls, supported_encoders: set) -> List[str]:
+        available = []
+        for label, spec in cls.CODEC_SPECS.items():
+            enc = str(spec["encoder"])
+            if not supported_encoders or enc in supported_encoders:
+                available.append(label)
+        return available if available else list(cls.CODEC_SPECS.keys())
 
-    def is_available(self) -> bool:
+
+class FFmpegService:
+    """FFmpeg/FFprobe 실행, GPU 인코더 탐지 및 진행률 파싱 (SRP)"""
+
+    TIME_PATTERN = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+    def __init__(self, ffmpeg_bin: str = "ffmpeg", ffprobe_bin: str = "ffprobe"):
+        self.ffmpeg_bin = ffmpeg_bin
+        self.ffprobe_bin = ffprobe_bin
+
+    @staticmethod
+    def _creation_flags() -> int:
+        return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    def detect_encoders(self) -> Tuple[bool, set]:
         try:
-            subprocess.run(
-                [self.ffmpeg_bin, "-version"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+            res = subprocess.run(
+                [self.ffmpeg_bin, "-hide_banner", "-encoders"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=True,
-                creationflags=self._get_creation_flags(),
+                creationflags=self._creation_flags(),
             )
-            return True
+            encoders = set()
+            for line in res.stdout.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[0].startswith("V"):
+                    encoders.add(parts[1])
+            return True, encoders
         except (OSError, subprocess.SubprocessError):
-            return False
+            return False, set()
+
+    def get_duration_sec(self, input_path: Path) -> float:
+        try:
+            res = subprocess.run(
+                [
+                    self.ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(input_path),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+                creationflags=self._creation_flags(),
+            )
+            return max(0.0, float(res.stdout.strip()))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return 0.0
 
     def build_command(self, input_path: Path, output_path: Path, settings: CompressionSettings) -> List[str]:
+        spec = CodecRegistry.CODEC_SPECS.get(
+            settings.codec_label,
+            CodecRegistry.CODEC_SPECS["H.265 / HEVC (CPU - 최고 압축률)"],
+        )
+        encoder = str(spec["encoder"])
+        quality_flag = str(spec["quality_flag"])
+        is_gpu = bool(spec["is_gpu"])
+        extra_args = list(spec["extra_args"])  # type: ignore
+
+        cpu_preset, nvenc_preset = CodecRegistry.PRESET_MAP.get(
+            settings.preset_label, ("slow", "p6")
+        )
+
         cmd = [
             self.ffmpeg_bin,
             "-y",
             "-i",
             str(input_path),
             "-c:v",
-            settings.codec,
-            "-crf",
-            str(settings.crf),
-            "-preset",
-            settings.preset,
+            encoder,
+            quality_flag,
+            str(settings.quality_value),
         ]
 
-        if settings.codec == "libx265":
-            cmd.extend(["-tag:v", "hvc1"])
+        if encoder in {"hevc_nvenc", "h264_nvenc"}:
+            cmd.extend(["-preset", nvenc_preset])
+        elif not is_gpu:
+            cmd.extend(["-preset", cpu_preset])
 
-        scale_filter = self.RESOLUTION_MAP.get(settings.resolution)
+        cmd.extend(extra_args)
+
+        scale_filter = CodecRegistry.RESOLUTION_MAP.get(settings.resolution)
         if scale_filter:
             cmd.extend(["-vf", scale_filter])
 
@@ -159,30 +320,53 @@ class FFmpegCompressor:
         cmd.append(str(output_path))
         return cmd
 
-    def compress_file(
+    def compress_with_progress(
         self,
         input_path: Path,
         output_path: Path,
         settings: CompressionSettings,
         cancel_event: threading.Event,
         on_process_started: Callable[[subprocess.Popen], None],
-    ) -> tuple[bool, str]:
+        on_progress: Callable[[float], None],
+    ) -> Tuple[bool, str]:
         if cancel_event.is_set():
             return False, "사용자 취소"
 
+        total_duration = self.get_duration_sec(input_path)
         cmd = self.build_command(input_path, output_path, settings)
+
         try:
             proc = subprocess.Popen(
                 cmd,
-                stdout=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                creationflags=self._get_creation_flags(),
+                bufsize=1,
+                creationflags=self._creation_flags(),
             )
             on_process_started(proc)
-            _, stderr_output = proc.communicate()
+
+            stderr_tail: List[str] = []
+            if proc.stderr is not None:
+                for line in proc.stderr:
+                    if cancel_event.is_set():
+                        proc.terminate()
+                        break
+                    stderr_tail.append(line.strip())
+                    if len(stderr_tail) > 8:
+                        stderr_tail.pop(0)
+
+                    if total_duration > 0:
+                        match = self.TIME_PATTERN.search(line)
+                        if match:
+                            h, m, s = map(float, match.groups())
+                            cur_sec = h * 3600 + m * 60 + s
+                            pct = min(99.5, max(0.0, (cur_sec / total_duration) * 100.0))
+                            on_progress(pct)
+
+            proc.wait()
 
             if cancel_event.is_set():
                 if output_path.exists():
@@ -190,30 +374,52 @@ class FFmpegCompressor:
                 return False, "작업 중단됨"
 
             if proc.returncode == 0 and output_path.exists():
+                on_progress(100.0)
                 return True, "완료"
 
-            last_lines = "\n".join(stderr_output.strip().splitlines()[-4:])
-            return False, f"FFmpeg 오류 (코드 {proc.returncode}): {last_lines}"
+            return False, f"FFmpeg 오류 (코드 {proc.returncode}): {' | '.join(stderr_tail[-3:])}"
         except OSError as exc:
             return False, f"실행 오류: {exc}"
 
+
+class DragDropParser:
+    """TkinterDnD 드롭 문자열을 Path 목록으로 안전하게 변환 (SRP)"""
+
     @staticmethod
-    def _get_creation_flags() -> int:
-        return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    def parse_drop_data(raw_data: str, root: tk.Misc) -> List[Path]:
+        try:
+            items = root.tk.splitlist(raw_data)
+        except tk.TclError:
+            items = raw_data.split()
+
+        collected: List[Path] = []
+        for item in items:
+            p = Path(item.strip("{}"))
+            if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS:
+                collected.append(p)
+            elif p.is_dir():
+                for child in sorted(p.rglob("*")):
+                    if child.is_file() and child.suffix.lower() == ".mov":
+                        collected.append(child)
+        return collected
 
 
 class MovBatchCompressorApp:
-    """Tkinter 기반 일괄 MOV 압축 및 파일명 변경 GUI"""
+    """드래그 앤 드롭, GPU 가속, 일괄 파일명 변경 지원 MOV 압축 GUI"""
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("MOV 일괄 최대 압축 & 파일명 변경기")
-        self.root.geometry("980x700")
-        self.root.minsize(860, 620)
+        self.root.title("MOV 일괄 최대 압축 & 파일명 변경기 (Pro)")
+        self.root.geometry("1040x750")
+        self.root.minsize(900, 650)
 
         self.config_repo = ConfigRepository(Path(CONFIG_FILE))
+        self.audit_logger = CompressionAuditLogger(Path(LOG_HISTORY_FILE))
         self.settings = self.config_repo.load()
-        self.compressor = FFmpegCompressor()
+        self.ffmpeg = FFmpegService()
+
+        self.ffmpeg_ok, self.supported_encoders = self.ffmpeg.detect_encoders()
+        self.available_codecs = CodecRegistry.get_available_labels(self.supported_encoders)
 
         self.tasks: List[VideoTaskItem] = []
         self.is_running = False
@@ -222,13 +428,19 @@ class MovBatchCompressorApp:
 
         self._init_variables()
         self._build_ui()
-        self._check_ffmpeg_on_startup()
+        self._register_dnd()
+        self._report_startup_environment()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _init_variables(self) -> None:
-        self.var_codec = tk.StringVar(value=self.settings.codec)
-        self.var_crf = tk.IntVar(value=self.settings.crf)
-        self.var_preset = tk.StringVar(value=self.settings.preset)
+        default_codec = (
+            self.settings.codec_label
+            if self.settings.codec_label in self.available_codecs
+            else self.available_codecs[0]
+        )
+        self.var_codec = tk.StringVar(value=default_codec)
+        self.var_quality = tk.IntVar(value=self.settings.quality_value)
+        self.var_preset = tk.StringVar(value=self.settings.preset_label)
         self.var_resolution = tk.StringVar(value=self.settings.resolution)
         self.var_fps = tk.StringVar(value=self.settings.fps)
         self.var_audio = tk.StringVar(value=self.settings.audio_bitrate)
@@ -248,34 +460,38 @@ class MovBatchCompressorApp:
         top_bar = ttk.Frame(main_frame)
         top_bar.pack(fill=tk.X, pady=(0, 8))
 
-        ttk.Button(top_bar, text="+ 동영상 파일 추가 (다중 선택)", command=self._add_files).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(top_bar, text="+ 동영상 파일 추가", command=self._add_files).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(top_bar, text="+ 폴더 내 MOV 일괄 추가", command=self._add_folder).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(top_bar, text="선택 항목 삭제", command=self._remove_selected).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(top_bar, text="목록 전체 비우기", command=self._clear_all).pack(side=tk.LEFT)
+        ttk.Button(top_bar, text="목록 비우기", command=self._clear_all).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(top_bar, text="저장 폴더 열기", command=self._open_output_folder).pack(side=tk.LEFT)
 
-        ttk.Label(
-            top_bar,
-            text="💡 출력 파일명을 더블클릭하면 개별 수정 가능",
-            foreground="#555555",
-        ).pack(side=tk.RIGHT)
+        dnd_hint = (
+            "드래그 앤 드롭 지원 활성 | 출력 파일명 더블클릭 편집"
+            if HAS_DND
+            else "출력 파일명 더블클릭 편집 (드래그 앤 드롭: pip install tkinterdnd2)"
+        )
+        ttk.Label(top_bar, text=dnd_hint, foreground="#555555").pack(side=tk.RIGHT)
 
         # 2. 파일 목록 테이블 (Treeview)
         tree_frame = ttk.Frame(main_frame)
         tree_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
 
-        columns = ("orig_name", "out_name", "orig_size", "comp_size", "status")
+        columns = ("orig_name", "out_name", "orig_size", "comp_size", "progress", "status")
         self.tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=10)
         self.tree.heading("orig_name", text="원본 파일명")
         self.tree.heading("out_name", text="출력 파일명 (더블클릭 편집)")
         self.tree.heading("orig_size", text="원본 용량")
-        self.tree.heading("comp_size", text="압축 후 용량")
+        self.tree.heading("comp_size", text="압축 후 용량 (절감률)")
+        self.tree.heading("progress", text="진행률")
         self.tree.heading("status", text="상태")
 
-        self.tree.column("orig_name", width=260, anchor=tk.W)
-        self.tree.column("out_name", width=280, anchor=tk.W)
-        self.tree.column("orig_size", width=100, anchor=tk.E)
-        self.tree.column("comp_size", width=130, anchor=tk.E)
-        self.tree.column("status", width=150, anchor=tk.CENTER)
+        self.tree.column("orig_name", width=240, anchor=tk.W)
+        self.tree.column("out_name", width=260, anchor=tk.W)
+        self.tree.column("orig_size", width=95, anchor=tk.E)
+        self.tree.column("comp_size", width=155, anchor=tk.E)
+        self.tree.column("progress", width=80, anchor=tk.CENTER)
+        self.tree.column("status", width=120, anchor=tk.CENTER)
 
         scrollbar = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=scrollbar.set)
@@ -283,6 +499,7 @@ class MovBatchCompressorApp:
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
 
         self.tree.bind("<Double-1>", self._on_tree_double_click)
+        self.tree.bind("<Delete>", lambda _: self._remove_selected())
 
         # 3. 일괄 파일명 변경 규칙 패널
         rename_group = ttk.LabelFrame(main_frame, text="일괄 파일명 변경 규칙", padding=10)
@@ -301,11 +518,11 @@ class MovBatchCompressorApp:
 
         self.lbl_prefix = ttk.Label(rename_group, text="접두사/기본명:")
         self.lbl_prefix.grid(row=0, column=2, sticky=tk.W, padx=(0, 4))
-        self.ent_prefix = ttk.Entry(rename_group, textvariable=self.var_prefix_base, width=16)
+        self.ent_prefix = ttk.Entry(rename_group, textvariable=self.var_prefix_base, width=18)
         self.ent_prefix.grid(row=0, column=3, padx=(0, 10))
 
         ttk.Label(rename_group, text="접미사:").grid(row=0, column=4, sticky=tk.W, padx=(0, 4))
-        self.ent_suffix = ttk.Entry(rename_group, textvariable=self.var_suffix, width=12)
+        self.ent_suffix = ttk.Entry(rename_group, textvariable=self.var_suffix, width=14)
         self.ent_suffix.grid(row=0, column=5, padx=(0, 10))
 
         ttk.Label(rename_group, text="시작 번호:").grid(row=0, column=6, sticky=tk.W, padx=(0, 4))
@@ -317,34 +534,38 @@ class MovBatchCompressorApp:
         )
         self._update_rename_inputs_state()
 
-        # 4. 최대 압축 인코딩 옵션 패널
-        opt_group = ttk.LabelFrame(main_frame, text="영상 압축 설정 (최대 압축 추천: H.265 / CRF 28 / slow)", padding=10)
+        # 4. 최대 압축 및 GPU 가속 인코딩 옵션 패널
+        opt_group = ttk.LabelFrame(
+            main_frame,
+            text="영상 압축 & GPU 하드웨어 가속 설정 (최대 압축: H.265 CPU / 고속 압축: NVENC·QSV·AMF)",
+            padding=10,
+        )
         opt_group.pack(fill=tk.X, pady=(0, 8))
 
-        ttk.Label(opt_group, text="비디오 코덱:").grid(row=0, column=0, sticky=tk.W, padx=(0, 4), pady=3)
+        ttk.Label(opt_group, text="코덱/가속:").grid(row=0, column=0, sticky=tk.W, padx=(0, 4), pady=3)
         ttk.Combobox(
             opt_group,
             textvariable=self.var_codec,
-            values=["libx265", "libx264", "libsvtav1"],
+            values=self.available_codecs,
             state="readonly",
-            width=12,
-        ).grid(row=0, column=1, padx=(0, 14), pady=3)
+            width=30,
+        ).grid(row=0, column=1, padx=(0, 12), pady=3)
 
-        ttk.Label(opt_group, text="CRF (높을수록 저용량):").grid(row=0, column=2, sticky=tk.W, padx=(0, 4), pady=3)
-        ttk.Spinbox(opt_group, from_=16, to=40, textvariable=self.var_crf, width=6).grid(
-            row=0, column=3, padx=(0, 14), pady=3
+        ttk.Label(opt_group, text="CRF/CQ (높을수록 저용량):").grid(row=0, column=2, sticky=tk.W, padx=(0, 4), pady=3)
+        ttk.Spinbox(opt_group, from_=16, to=42, textvariable=self.var_quality, width=6).grid(
+            row=0, column=3, padx=(0, 12), pady=3
         )
 
-        ttk.Label(opt_group, text="인코딩 속도:").grid(row=0, column=4, sticky=tk.W, padx=(0, 4), pady=3)
+        ttk.Label(opt_group, text="인코딩 프리셋:").grid(row=0, column=4, sticky=tk.W, padx=(0, 4), pady=3)
         ttk.Combobox(
             opt_group,
             textvariable=self.var_preset,
-            values=["ultrafast", "fast", "medium", "slow", "veryslow"],
+            values=list(CodecRegistry.PRESET_MAP.keys()),
             state="readonly",
-            width=10,
-        ).grid(row=0, column=5, padx=(0, 14), pady=3)
+            width=18,
+        ).grid(row=0, column=5, padx=(0, 12), pady=3)
 
-        ttk.Label(opt_group, text="출력 확장자:").grid(row=0, column=6, sticky=tk.W, padx=(0, 4), pady=3)
+        ttk.Label(opt_group, text="확장자:").grid(row=0, column=6, sticky=tk.W, padx=(0, 4), pady=3)
         ext_cb = ttk.Combobox(
             opt_group,
             textvariable=self.var_ext,
@@ -359,10 +580,10 @@ class MovBatchCompressorApp:
         ttk.Combobox(
             opt_group,
             textvariable=self.var_resolution,
-            values=["원본 유지", "1080p (FHD)", "720p (HD)", "480p (SD)"],
+            values=list(CodecRegistry.RESOLUTION_MAP.keys()),
             state="readonly",
-            width=12,
-        ).grid(row=1, column=1, padx=(0, 14), pady=3)
+            width=15,
+        ).grid(row=1, column=1, sticky=tk.W, padx=(0, 12), pady=3)
 
         ttk.Label(opt_group, text="프레임(FPS):").grid(row=1, column=2, sticky=tk.W, padx=(0, 4), pady=3)
         ttk.Combobox(
@@ -371,7 +592,7 @@ class MovBatchCompressorApp:
             values=["원본 유지", "30fps", "24fps"],
             state="readonly",
             width=10,
-        ).grid(row=1, column=3, padx=(0, 14), pady=3)
+        ).grid(row=1, column=3, padx=(0, 12), pady=3)
 
         ttk.Label(opt_group, text="오디오 비트레이트:").grid(row=1, column=4, sticky=tk.W, padx=(0, 4), pady=3)
         ttk.Combobox(
@@ -386,12 +607,12 @@ class MovBatchCompressorApp:
         dir_frame = ttk.Frame(main_frame)
         dir_frame.pack(fill=tk.X, pady=(0, 8))
 
-        ttk.Label(dir_frame, text="저장 폴더 (비워두면 원본과 같은 폴더에 저장):").pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Label(dir_frame, text="저장 폴더 (비워두면 원본 폴더에 저장):").pack(side=tk.LEFT, padx=(0, 6))
         ttk.Entry(dir_frame, textvariable=self.var_output_dir).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
         ttk.Button(dir_frame, text="폴더 선택", command=self._choose_output_dir).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(dir_frame, text="초기화", command=lambda: self.var_output_dir.set("")).pack(side=tk.LEFT)
 
-        # 6. 진행 상태 및 실행 버튼
+        # 6. 전체 진행 상태 및 실행 버튼
         action_frame = ttk.Frame(main_frame)
         action_frame.pack(fill=tk.X, pady=(0, 6))
 
@@ -405,18 +626,49 @@ class MovBatchCompressorApp:
         self.btn_stop.pack(side=tk.LEFT)
 
         # 7. 하단 로그 창
-        self.log_text = tk.Text(main_frame, height=6, state=tk.DISABLED, bg="#1e1e1e", fg="#d4d4d4", font=("Consolas", 9))
+        self.log_text = tk.Text(
+            main_frame, height=7, state=tk.DISABLED, bg="#1e1e1e", fg="#d4d4d4", font=("Consolas", 9)
+        )
         self.log_text.pack(fill=tk.X)
 
-    def _check_ffmpeg_on_startup(self) -> None:
-        if self.compressor.is_available():
-            self._log("FFmpeg 감지 완료. 압축할 .mov 파일을 추가하세요.")
+    def _register_dnd(self) -> None:
+        if not HAS_DND or DND_FILES is None:
+            return
+        try:
+            self.root.drop_target_register(DND_FILES)  # type: ignore[attr-defined]
+            self.root.dnd_bind("<<Drop>>", self._on_drop_files)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    def _on_drop_files(self, event: tk.Event) -> None:
+        if self.is_running:
+            return
+        raw_data = getattr(event, "data", "")
+        if not raw_data:
+            return
+        paths = DragDropParser.parse_drop_data(raw_data, self.root)
+        if paths:
+            self._append_paths(paths)
         else:
-            self._log("[경고] 시스템 PATH에서 'ffmpeg'를 찾을 수 없습니다. FFmpeg를 설치한 뒤 실행하세요.")
+            self._log("[알림] 드롭된 항목에서 지원되는 동영상(.mov 등)을 찾지 못했습니다.")
+
+    def _report_startup_environment(self) -> None:
+        if not self.ffmpeg_ok:
+            self._log("[경고] 시스템 PATH에서 'ffmpeg'를 찾을 수 없습니다. FFmpeg를 먼저 설치해 주세요.")
             messagebox.showwarning(
                 "FFmpeg 미설치",
-                "시스템 환경 변수(PATH)에서 FFmpeg를 찾을 수 없습니다.\nFFmpeg를 설치하거나 실행 파일과 같은 폴더에 배치해 주세요.",
+                "시스템 환경 변수(PATH)에서 FFmpeg를 찾을 수 없습니다.\nFFmpeg를 설치한 뒤 실행해 주세요.",
             )
+            return
+
+        gpu_list = [
+            enc
+            for enc in ("hevc_nvenc", "h264_nvenc", "hevc_qsv", "hevc_amf")
+            if enc in self.supported_encoders
+        ]
+        gpu_msg = ", ".join(gpu_list) if gpu_list else "없음 (CPU 인코딩 사용)"
+        dnd_msg = "활성화됨" if HAS_DND else "비활성 (pip install tkinterdnd2 시 활성)"
+        self._log(f"환경 준비 완료 | 감지된 GPU 인코더: {gpu_msg} | 드래그 앤 드롭: {dnd_msg}")
 
     def _log(self, message: str) -> None:
         self.log_text.configure(state=tk.NORMAL)
@@ -426,9 +678,9 @@ class MovBatchCompressorApp:
 
     def _collect_settings(self) -> CompressionSettings:
         return CompressionSettings(
-            codec=self.var_codec.get(),
-            crf=int(self.var_crf.get()),
-            preset=self.var_preset.get(),
+            codec_label=self.var_codec.get(),
+            quality_value=int(self.var_quality.get()),
+            preset_label=self.var_preset.get(),
             resolution=self.var_resolution.get(),
             fps=self.var_fps.get(),
             audio_bitrate=self.var_audio.get(),
@@ -460,7 +712,7 @@ class MovBatchCompressorApp:
     def _add_files(self) -> None:
         paths = filedialog.askopenfilenames(
             title="압축할 MOV / 동영상 파일 선택",
-            filetypes=[("MOV 동영상", "*.mov *.MOV"), ("모든 동영상", "*.mov *.mp4 *.mkv *.avi"), ("모든 파일", "*.*")],
+            filetypes=[("MOV 동영상", "*.mov *.MOV"), ("지원 동영상", "*.mov *.mp4 *.mkv *.avi"), ("모든 파일", "*.*")],
         )
         if paths:
             self._append_paths([Path(p) for p in paths])
@@ -545,6 +797,25 @@ class MovBatchCompressorApp:
         if folder:
             self.var_output_dir.set(folder)
 
+    def _open_output_folder(self) -> None:
+        custom_dir = self.var_output_dir.get().strip()
+        if custom_dir and Path(custom_dir).exists():
+            target = Path(custom_dir)
+        elif self.tasks:
+            target = self.tasks[0].source_path.parent
+        else:
+            target = Path.cwd()
+
+        try:
+            if os.name == "nt":
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.run(["open", str(target)], check=False)
+            else:
+                subprocess.run(["xdg-open", str(target)], check=False)
+        except OSError as exc:
+            messagebox.showerror("오류", f"폴더를 열 수 없습니다: {exc}")
+
     def _refresh_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
         ext = self.var_ext.get()
@@ -563,9 +834,17 @@ class MovBatchCompressorApp:
                     f"{task.output_stem}{ext}",
                     f"{task.orig_size_mb:.1f} MB",
                     comp_str,
+                    f"{task.progress_pct:.0f}%",
                     task.status,
                 ),
             )
+
+    def _update_row_progress(self, idx: int, pct: float) -> None:
+        if 0 <= idx < len(self.tasks):
+            self.tasks[idx].progress_pct = pct
+            item_id = str(idx)
+            if self.tree.exists(item_id):
+                self.tree.set(item_id, "progress", f"{pct:.0f}%")
 
     def _start_compression(self) -> None:
         if self.is_running:
@@ -573,7 +852,7 @@ class MovBatchCompressorApp:
         if not self.tasks:
             messagebox.showinfo("알림", "먼저 압축할 동영상 파일을 추가해 주세요.")
             return
-        if not self.compressor.is_available():
+        if not self.ffmpeg_ok:
             messagebox.showerror("오류", "FFmpeg가 설치되어 있지 않아 인코딩을 시작할 수 없습니다.")
             return
 
@@ -588,7 +867,9 @@ class MovBatchCompressorApp:
 
         for task in self.tasks:
             task.status = "대기 중"
+            task.progress_pct = 0.0
             task.comp_size_mb = 0.0
+            task.elapsed_sec = 0.0
         self._refresh_tree()
 
         thread = threading.Thread(target=self._worker_loop, args=(settings,), daemon=True)
@@ -604,6 +885,10 @@ class MovBatchCompressorApp:
 
     def _worker_loop(self, settings: CompressionSettings) -> None:
         success_count = 0
+        total_orig_mb = 0.0
+        total_comp_mb = 0.0
+        batch_start = time.perf_counter()
+
         for idx, task in enumerate(self.tasks):
             if self.cancel_event.is_set():
                 task.status = "취소됨"
@@ -617,45 +902,65 @@ class MovBatchCompressorApp:
             target_dir.mkdir(parents=True, exist_ok=True)
             out_path = FilenameResolver.resolve_unique_path(target_dir, task.output_stem, settings.output_ext)
 
-            self.root.after(0, self._log, f"[{idx + 1}/{len(self.tasks)}] 시작: {task.source_path.name} -> {out_path.name}")
+            self.root.after(
+                0,
+                self._log,
+                f"[{idx + 1}/{len(self.tasks)}] 시작 ({settings.codec_label}): {task.source_path.name} -> {out_path.name}",
+            )
 
-            ok, msg = self.compressor.compress_file(
+            t0 = time.perf_counter()
+            ok, msg = self.ffmpeg.compress_with_progress(
                 input_path=task.source_path,
                 output_path=out_path,
                 settings=settings,
                 cancel_event=self.cancel_event,
                 on_process_started=lambda p: setattr(self, "current_process", p),
+                on_progress=lambda pct, i=idx: self.root.after(0, self._update_row_progress, i, pct),
             )
+            task.elapsed_sec = time.perf_counter() - t0
 
             if ok:
                 task.comp_size_mb = out_path.stat().st_size / (1024 * 1024)
                 task.status = "완료"
                 success_count += 1
+                total_orig_mb += task.orig_size_mb
+                total_comp_mb += task.comp_size_mb
+                self.audit_logger.record(task, out_path, settings)
                 self.root.after(
                     0,
                     self._log,
-                    f"  └ 완료: {task.orig_size_mb:.1f}MB → {task.comp_size_mb:.1f}MB ({out_path})",
+                    f"  └ 완료 ({task.elapsed_sec:.1f}초): {task.orig_size_mb:.1f}MB → {task.comp_size_mb:.1f}MB",
                 )
             else:
                 task.status = "실패" if not self.cancel_event.is_set() else "취소됨"
                 self.root.after(0, self._log, f"  └ {msg}")
 
-            self.root.after(0, self._update_progress, idx + 1)
+            self.root.after(0, self._update_batch_progress, idx + 1)
 
-        self.root.after(0, self._on_all_finished, success_count)
+        batch_elapsed = time.perf_counter() - batch_start
+        self.root.after(0, self._on_all_finished, success_count, total_orig_mb, total_comp_mb, batch_elapsed)
 
-    def _update_progress(self, value: int) -> None:
+    def _update_batch_progress(self, value: int) -> None:
         self.progress.configure(value=value)
         self._refresh_tree()
 
-    def _on_all_finished(self, success_count: int) -> None:
+    def _on_all_finished(
+        self, success_count: int, total_orig_mb: float, total_comp_mb: float, batch_elapsed: float
+    ) -> None:
         self.is_running = False
         self.current_process = None
         self.btn_start.configure(state=tk.NORMAL)
         self.btn_stop.configure(state=tk.DISABLED)
-        self._log(f"작업 종료: 총 {len(self.tasks)}개 중 {success_count}개 압축 성공.")
+
+        saved_mb = max(0.0, total_orig_mb - total_comp_mb)
+        saved_pct = (saved_mb / total_orig_mb * 100.0) if total_orig_mb > 0 else 0.0
+        summary = (
+            f"작업 종료 ({batch_elapsed:.1f}초 소요) | 성공: {success_count}/{len(self.tasks)}개 | "
+            f"총 절감: {total_orig_mb:.1f}MB → {total_comp_mb:.1f}MB (-{saved_pct:.1f}%)"
+        )
+        self._log(summary)
         if not self.cancel_event.is_set():
-            messagebox.showinfo("완료", f"일괄 압축이 완료되었습니다.\n(성공: {success_count} / 전체: {len(self.tasks)})")
+            messagebox.showinfo("일괄 압축 완료", summary)
 
     def _on_close(self) -> None:
         if self.is_running:
@@ -666,7 +971,13 @@ class MovBatchCompressorApp:
         self.root.destroy()
 
 
+def create_root_window() -> tk.Tk:
+    if HAS_DND and TkinterDnD is not None:
+        return TkinterDnD.Tk()
+    return tk.Tk()
+
+
 if __name__ == "__main__":
-    root = tk.Tk()
+    root = create_root_window()
     app = MovBatchCompressorApp(root)
     root.mainloop()
